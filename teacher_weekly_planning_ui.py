@@ -25,6 +25,7 @@ from weekly_planning_editor import (PLANNER_CSS, render_question_card, mark_edit
                                     standard_picker_label, standard_skill_name,
                                     standard_matches_search, remember_recent_standards)
 from weekly_planning_bulk import preview_targets, publish_targets
+from weekly_planning_bridge import parse_package, store_snapshots, prepare_transfer, save_store
 
 
 def _message(exc):
@@ -527,6 +528,68 @@ def _render_review(store, state, repository, prefix, class_ids, class_names):
                 st.error(_message(exc))
 
 
+def _reset_external_draft(session_key):
+    # A new widget generation prevents stale Streamlit inputs from restoring old values.
+    st.session_state.pop(session_key, None)
+    st.session_state[session_key + ':refresh_epoch'] = uuid4().hex
+
+
+def _render_transfer(store, repository, week, failed_drafts):
+    """Optional curriculum-only fallback. Uses the same draft storage as normal edits."""
+    with st.expander('Import approved weekly questions', expanded=False):
+        st.caption('Paste the ChatGPT transfer JSON, or choose its JSON file. Imports save editable drafts only.')
+        raw = st.text_area('Planning package JSON', key='weekly_transfer_text', height=100)
+        uploaded = st.file_uploader('Or choose a JSON package', type=['json'], key='weekly_transfer_file')
+        if not raw.strip() and uploaded is None:
+            return
+        if raw.strip() and uploaded is not None:
+            st.warning('Choose either pasted JSON or a file, not both.')
+            return
+        if failed_drafts:
+            st.warning('Resolve unsaved planner edits before importing.')
+            return
+        try:
+            package = parse_package(uploaded.getvalue() if uploaded else raw)
+            if package['week_start'] != week.isoformat():
+                st.warning('Select the instructional week in your package first.')
+                return
+            preview = prepare_transfer(package, store_snapshots(store, repository, package))
+        except Exception as exc:
+            st.error('Cannot preview transfer: ' + _message(exc))
+            return
+        for item in preview['items']:
+            st.markdown(f"**Block {item['block']}** · {len(item['changes'])} change(s)")
+            for change in item['changes']:
+                st.caption(change + (' · replaces existing content' if change in item['conflicts'] else ''))
+            if item['conflicts']:
+                with st.expander(f"Review Block {item['block']} replacements"):
+                    for detail in item['details']:
+                        if detail['label'] in item['conflicts']:
+                            st.write(detail['label'])
+                            st.write('Before', detail['before'])
+                            st.write('After', detail['after'])
+            for blocker in item['blockers']:
+                st.warning(blocker)
+        conflicts = any(item['conflicts'] for item in preview['items'])
+        confirmed = not conflicts or st.checkbox('Replace only the listed existing content',
+                                                   key='transfer_confirm_' + preview['digest'])
+        blocked = any(item['blockers'] for item in preview['items'])
+        if st.button('Save to editable drafts', disabled=blocked or not confirmed or not any(i['changes'] for i in preview['items']),
+                     key='transfer_save_' + preview['digest']):
+            try:
+                outcomes = save_store(store, repository, package, preview,
+                                      approval=preview['digest'] if confirmed else None)
+                for item, outcome in zip(preview['items'], outcomes):
+                    if outcome['status'] == 'saved':
+                        key = f"weekly_planner::{item['class_id']}::{week}"
+                        # All working drafts were flushed before this panel opened.
+                        _reset_external_draft(key)
+                st.session_state['weekly_transfer_report'] = outcomes
+                st.rerun()
+            except Exception as exc:
+                st.error(_message(exc))
+
+
 def render_weekly_planning(store):
     if not teacher_can_present():
         st.warning('Sign in as a teacher to plan assignments.')
@@ -569,12 +632,25 @@ def render_weekly_planning(store):
         session_key = f'weekly_planner::{class_id}::{week}'
         repository = plan_repository(store)
         failed_drafts = _flush_working_drafts(store, repository)
+        if report := st.session_state.pop('weekly_transfer_report', None):
+            for item in report:
+                message = f"Block {item['block']}: {item['status']}"
+                if item['status'] in ('saved', 'unchanged'):
+                    st.success(message)
+                else:
+                    st.warning(message)
+        if st.button('Refresh saved draft', key='weekly_refresh_saved', disabled=session_key in failed_drafts):
+            _reset_external_draft(session_key)
+            st.rerun()
+        _render_transfer(store, repository, week, failed_drafts)
         try:
             if session_key not in st.session_state:
                 record = repository.load(class_id, week)
                 plan = record['plan'] if record else new_plan(store, class_id, week)
                 st.session_state[session_key] = {'plan': deepcopy(plan), 'saved_plan': deepcopy(plan),
-                                                'revision': record['revision'] if record else 0, 'view': 'edit'}
+                                                'revision': record['revision'] if record else 0, 'view': 'edit',
+                                                'editor_epoch': 0,
+                                                'refresh_epoch': st.session_state.get(session_key + ':refresh_epoch', '')}
         except Exception as exc:
             st.error(_message(exc))
             return
@@ -589,7 +665,7 @@ def render_weekly_planning(store):
             state['recent_standard_codes'] = list(dict.fromkeys(
                 code for code in [*previous, *current['standards'], *current['quiz_standards'],
                                   *from_questions] if code in BY_CODE))[:8]
-        prefix = f"{session_key}::sheet252::{state.get('editor_epoch', 0)}::"
+        prefix = f"{session_key}::sheet252::{state.get('refresh_epoch', '')}::{state.get('editor_epoch', 0)}::"
         for failed_key in failed_drafts:
             if failed_key != session_key:
                 pending = st.session_state[failed_key]['plan']

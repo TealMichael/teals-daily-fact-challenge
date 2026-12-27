@@ -47,6 +47,13 @@ def new_plan(store, class_id: str, week: date) -> dict:
     week = monday_for(week)
     snapshots = load_published_week(store, class_id, week)
     prior = load_published_week(store, class_id, week - timedelta(days=7))
+    return plan_from_snapshots(class_id, week, snapshots, prior)
+
+
+def plan_from_snapshots(class_id, week, snapshots, prior, *, today=None):
+    """Build the normal editable plan from curriculum-only snapshots."""
+    week = monday_for(week)
+    today = today or current_daily_date()
     # Derive prior instruction from Mon–Thu published Igniters, never from the
     # current week's standards or the previous Friday's already-lagged quiz.
     prior_codes = list(dict.fromkeys(q.get("standard_code", "")
@@ -57,7 +64,7 @@ def new_plan(store, class_id: str, week: date) -> dict:
     for i, existing in enumerate(snapshots):
         d = week + timedelta(days=i)
         day = {"date": d.isoformat(), "kind": "igniter" if i < 4 else "quiz",
-               "enabled": existing is not None or d >= current_daily_date(),
+               "enabled": existing is not None or d >= today,
                "questions": deepcopy(existing["questions"]) if existing else
                             [blank_question() for _ in range(2 if i < 4 else 5)]}
         if i == 4:
