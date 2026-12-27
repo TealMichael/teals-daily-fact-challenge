@@ -67,12 +67,12 @@ into a public commit containing actual lesson questions.
    and capture the JSON in preview.json. Show the teacher exact conflicts and
    proposed replacements (before/after), block/date counts and blockers. If
    there are conflicts, obtain explicit approval of that exact preview;
-   a digest binds the approved preview. Do not treat initial approval as
+   a digest binds the complete approved preview, package, track and dates. It is not authentication. Do not treat initial approval as
    approval to overwrite existing content. If no conflicts, the initial
    approved package suffices. If blocked, stop and resolve; never override.
-4. Run `python weekly_planning_bridge.py save preview.json` (add
+4. Run `python weekly_planning_bridge.py save preview.json --package package.json --snapshot snapshot.json` (add
    `--approval DIGEST` only after explicit replacement approval). This emits
-   one guarded SELECT per changed block, invoking the existing restricted
+   one guarded SELECT per changed block. It checks the current classroom mapping, exact draft before-image, published snapshot, dates and started-work locks before invoking the existing restricted
    `tdfc_save_week_plan` RPC with the expected revision and full native draft.
    Execute each query in the same project; do not execute any publication
    function. A null, exception or timeout is not success. After ambiguity,
@@ -80,8 +80,7 @@ into a public commit containing actual lesson questions.
 5. Re-run the snapshot and compare each saved plan with the proposed plan,
    including revision increase. Report saved, unchanged, blocked or
    unconfirmed by block. Never claim all saved if only some succeeded.
-6. Open the Plan page and choose the requested week and block. If the page
-   was already open, click Refresh saved draft before editing. Continue
+6. Open the Plan page and choose the requested week and block. An open clean editor refreshes on the next rerun; use Refresh saved draft if needed. Unsaved edits are retained on revision conflict. Continue
    with the existing independent edit and publish workflow.
 
 This direct path uses existing server functions, not an exposed endpoint.
@@ -94,7 +93,7 @@ In the authenticated Plan page select the target instructional week.
 Open **Import approved weekly questions**, paste JSON or select a JSON file,
 review changes, explicitly authorize any listed replacements, then choose
 **Save to editable drafts**. The same validation and preview engine is used.
-The ordinary page continues to edit and publish independently. A refresh
+The importer checks started work with a count-only HEAD request (no student records returned). The ordinary page continues to edit and publish independently. A refresh
 without unsaved work is available for externally saved drafts.
 
 ## Verification
@@ -103,3 +102,17 @@ Run `python -B weekly_planning_bridge_tests.py` with app dependencies in
 place. All examples are synthetic. The live connection must be checked
 read-only before any approved real transfer. There is intentionally no
 synthetic write to a real classroom or publication test against production.
+
+### Offline security and reliability regressions
+
+- `python -B weekly_planning_bridge_tests.py` — package, approval, routing, native grading, CLI and concurrent edits.
+- `python -B weekly_planning_bridge_ui_tests.py` — real Streamlit AppTest with an isolated memory store and empty question-bank fixture; paste/file import, authentication, manual edits and stale-session protection.
+- `npm install --no-save --ignore-scripts @electric-sql/pglite@0.6.4` then
+  `python -B weekly_planning_bridge_pg_tests.py` — real PostgreSQL WASM in memory,
+  with synthetic schema and the existing draft-save/snapshot RPC definitions.
+  Never execute the test fixture SQL on any real project. This dependency is
+  only for optional development testing; it is not a production dependency.
+
+The connected Supabase role remains privileged; the approval digest is a
+review integrity check, not a credential or signature. Keep actual packages,
+snapshots, previews, SQL and results private. Do not place them in GitHub.

@@ -12,7 +12,7 @@ from uuid import UUID
 from fact_engine import current_daily_date
 from indiana_math_standards import BY_CODE
 from weekly_planning import (normalize_question, plan_from_snapshots,
-                             load_published_week)
+                             load_published_week, blank_question)
 
 TRACKS = {"on-level": (1, 3), "advanced": (2,)}
 QUESTION_FIELDS = {"prompt", "question_type", "correct_answer", "standard_code",
@@ -37,14 +37,18 @@ def _unique_pairs(pairs):
     return result
 
 
+def _reject_constant(_):
+    raise ValueError("Invalid JSON constant.")
+
+
 def parse_package(raw):
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8")
     if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_BYTES:
         raise ValueError("Transfer must be a JSON text package of at most 128 KB.")
-    p = json.loads(raw, object_pairs_hook=_unique_pairs)
+    p = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_constant)
     _keys(p, {"schema", "week_start", "track", "blocks", "updates"}, {"schema", "week_start", "track", "updates"})
-    if type(p["schema"]) is not int or p["schema"] != 1 or p["track"] not in TRACKS:
+    if type(p["schema"]) is not int or p["schema"] != 1 or not isinstance(p["track"], str) or p["track"] not in TRACKS:
         raise ValueError("Use transfer schema 1 and on-level or advanced track.")
     week = date.fromisoformat(p["week_start"])
     if week.isoformat() != p["week_start"] or week.weekday() != 0:
@@ -105,6 +109,23 @@ def _block_map(classes, blocks):
     return result
 
 
+def _assignment_locked(store, row, i):
+    if not row:
+        return False
+    if not hasattr(store, "client"):
+        return bool(store.weekly_quiz_locked(row["id"]) if i == 4 else store.warmup_set_locked(row["id"]))
+    # The legacy planner lock readers fetch student IDs internally. The import
+    # bridge only needs a Boolean, so use a HEAD count with an inner FK join.
+    # No student rows or identifiers are returned to the transfer workflow.
+    table, key = ("weekly_quiz_answers", "quiz_id") if i == 4 else ("warmup_answers", "warmup_set_id")
+    response = (store.client.table(table)
+                .select(f"{key},students!{table}_student_id_fkey!inner(is_test)", count="exact", head=True)
+                .eq(key, str(row["id"])).eq("students.is_test", "false").limit(1).execute())
+    if type(response.count) is not int or response.count < 0:
+        raise ValueError("Cannot verify assignment lock status.")
+    return response.count > 0
+
+
 def store_snapshots(store, repository, package, *, today=None):
     week = date.fromisoformat(package["week_start"])
     snapshots = []
@@ -112,8 +133,7 @@ def store_snapshots(store, repository, package, *, today=None):
         published = load_published_week(store, cid, week)
         prior = load_published_week(store, cid, week - timedelta(days=7))
         record = repository.load(cid, week)
-        locked = [bool(row and (store.weekly_quiz_locked(row["id"]) if i == 4 else store.warmup_set_locked(row["id"])))
-                  for i, row in enumerate(published)]
+        locked = [_assignment_locked(store, row, i) for i, row in enumerate(published)]
         snapshots.append({"block": block, "class_id": cid, "record": record,
                           "published": published, "prior": prior, "locked": locked})
     return snapshots
@@ -130,15 +150,26 @@ def prepare_transfer(package, snapshots, *, today=None):
     """Preview exact changes. A conflict is never permission to overwrite."""
     today = today or current_daily_date()
     week = date.fromisoformat(package["week_start"])
+    if not isinstance(snapshots, list) or any(not isinstance(s, dict) or type(s.get("block")) is not int for s in snapshots):
+        raise ValueError("Invalid block snapshots.")
     if sorted(s["block"] for s in snapshots) != package["blocks"]:
         raise ValueError("Snapshot did not resolve every requested block exactly once.")
     prepared = []
+    seen_classes = set()
     for s in sorted(snapshots, key=lambda s: s["block"]):
         published, prior, locked = s["published"], s["prior"], s["locked"]
-        if any(len(x) != 5 for x in (published, prior, locked)):
+        if any(not isinstance(x, list) or len(x) != 5 for x in (published, prior, locked)) or any(type(x) is not bool for x in locked):
             raise ValueError("Incomplete assignment snapshot.")
         cid = str(s["class_id"])
+        if str(UUID(cid)) != cid or cid in seen_classes:
+            raise ValueError("Invalid or duplicate classroom identity.")
+        seen_classes.add(cid)
         record = s["record"]
+        if record is not None and (not isinstance(record, dict) or type(record.get("revision")) is not int
+                                   or record["revision"] < 1
+                                   or record.get("class_id", cid) != cid
+                                   or record.get("week_start", week.isoformat()) != week.isoformat()):
+            raise ValueError("Invalid draft revision or classroom identity.")
         plan = deepcopy(record["plan"]) if record else plan_from_snapshots(cid, week, published, prior, today=today)
         if plan["class_id"] != cid or plan["week_start"] != week.isoformat() or len(plan["days"]) != 5 or len(plan["baseline"]) != 5:
             raise ValueError("Saved plan identity or shape is invalid.")
@@ -162,7 +193,8 @@ def prepare_transfer(package, snapshots, *, today=None):
                 label = f"{u['date']} Q{slot}"
                 local_changes.append(label)
                 local_details.append({"label": label, "before": deepcopy(old), "after": deepcopy(q)})
-                if old.get("prompt") or old.get("correct_answer"):
+                if any(value != blank_question().get(key) and (value or key in blank_question())
+                       for key, value in old.items() if key != "slot"):
                     local_conflicts.append(label)
                 proposed["questions"][j] = deepcopy(q)
             if "enabled" in u and u["enabled"] != day.get("enabled", True):
@@ -201,11 +233,15 @@ def prepare_transfer(package, snapshots, *, today=None):
         prepared.append({"block": s["block"], "class_id": cid, "revision": record["revision"] if record else 0,
                          "published": published, "plan": plan, "changes": changes,
                          "conflicts": conflicts, "blockers": blockers, "details": details, "touched": sorted(set(touched))})
-    return {"week_start": week.isoformat(), "items": prepared, "digest": _digest(prepared)}
+    envelope = {"week_start": week.isoformat(), "track": package["track"],
+                "blocks": package["blocks"], "package_digest": _digest(package), "items": prepared}
+    return {**envelope, "digest": _digest(envelope)}
 
 
 def check_approval(preview, approval=None):
-    if preview["digest"] != _digest(preview["items"]):
+    _keys(preview, {"week_start", "track", "blocks", "package_digest", "items", "digest"},
+          {"week_start", "track", "blocks", "package_digest", "items", "digest"})
+    if preview["digest"] != _digest({k: v for k, v in preview.items() if k != "digest"}):
         raise ValueError("Preview content changed.")
     if any(x["blockers"] for x in preview["items"]):
         raise ValueError("Resolve blocked activities before saving.")
@@ -223,6 +259,17 @@ def save_store(store, repository, package, preview, *, approval=None):
         block = item["block"]
         if not item["changes"]:
             results.append({"block": block, "status": "unchanged"})
+            continue
+        # A different block can change after the first preflight (or after
+        # another block saves). Recheck this block, then let the RPC enforce CAS.
+        try:
+            narrowed = {**package, "blocks": [block]}
+            now_item = prepare_transfer(narrowed, store_snapshots(store, repository, narrowed))["items"][0]
+            if now_item != item:
+                results.append({"block": block, "status": "blocked — changed; preview again"})
+                continue
+        except Exception:
+            results.append({"block": block, "status": "blocked — cannot verify; preview again"})
             continue
         try:
             record = repository.save(item["plan"], item["revision"])
@@ -271,12 +318,18 @@ def snapshot_sql(package):
       from public.classes c where c.active and c.class_name in ({names}) order by c.class_name;"""
 
 
-def save_sql(preview, approval=None):
+def save_sql(preview, approval=None, *, package, snapshots, today=None):
     """One guarded existing-RPC call per selected block; no publish or raw table writes."""
-    check_approval(preview, approval)
+    # Reconstruct from the original validated package and snapshot rather than
+    # accepting arbitrary changes/conflicts/guards in a rehashed preview file.
+    rebuilt = prepare_transfer(package, snapshots, today=today)
+    if rebuilt != preview:
+        raise ValueError("Preview no longer matches the original package and snapshot. Preview again.")
+    check_approval(rebuilt, approval)
     result = []
     week = date.fromisoformat(preview["week_start"])
     w = _sql_text(week.isoformat()) + "::date"
+    by_block = {s["block"]: s for s in snapshots}
     for item in preview["items"]:
         if not item["changes"]:
             continue
@@ -285,7 +338,16 @@ def save_sql(preview, approval=None):
             raise ValueError("Unexpected block.")
         cid = _sql_text(str(UUID(item["class_id"]))) + "::uuid"
         guards = [f"exists(select 1 from public.classes where active and class_id={cid} and class_name={_sql_text(f'Block {block}')})",
+                  f"(select count(*) from public.classes where active and class_name={_sql_text(f'Block {block}')}) = 1",
                   f"public.tdfc_week_assignments({cid},{w}) = {_sql_json(item['published'])}"]
+        # A snapshot is not an authority: compare its complete before-image
+        # against the database in addition to the RPC's revision check.
+        draft_where = f"class_id={cid} and week_start={w}"
+        source = by_block[block]["record"]
+        if source is None:
+            guards.append(f"not exists(select 1 from public.weekly_planning_drafts where {draft_where})")
+        else:
+            guards.append(f"exists(select 1 from public.weekly_planning_drafts where {draft_where} and revision={item['revision']} and plan={_sql_json(source['plan'])})")
         for i in item["touched"]:
             if i not in range(5):
                 raise ValueError("Invalid touched day.")
@@ -306,11 +368,17 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=("snapshot", "preview", "save"))
     parser.add_argument("input", help="Local temporary JSON file; never commit actual classroom plans.")
     parser.add_argument("--snapshot")
+    parser.add_argument("--package", help="Original approved package, required for save.")
     parser.add_argument("--approval")
     args = parser.parse_args()
     raw = Path(args.input).read_text(encoding="utf-8")
     if args.action == "save":
-        print(json.dumps(save_sql(json.loads(raw), args.approval), indent=2))
+        if not args.package or not args.snapshot:
+            parser.error("save requires --package and --snapshot")
+        package = parse_package(Path(args.package).read_text(encoding="utf-8"))
+        snapshots = json.loads(Path(args.snapshot).read_text(encoding="utf-8"), object_pairs_hook=_unique_pairs)
+        print(json.dumps(save_sql(json.loads(raw, object_pairs_hook=_unique_pairs), args.approval,
+                                  package=package, snapshots=snapshots), indent=2))
     else:
         package = parse_package(raw)
         if args.action == "snapshot":

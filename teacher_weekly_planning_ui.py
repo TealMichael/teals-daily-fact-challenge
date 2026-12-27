@@ -534,6 +534,19 @@ def _reset_external_draft(session_key):
     st.session_state[session_key + ':refresh_epoch'] = uuid4().hex
 
 
+def _refresh_clean_draft(repository, session_key, class_id, week):
+    """Adopt an external revision only when no local work would be discarded."""
+    state = st.session_state.get(session_key)
+    if not state or state.get('save_error') or state.get('image_error') or state.get('pending_images'):
+        return
+    if _canonical_draft(state['plan']) != state['saved_plan']:
+        return
+    record = repository.load(class_id, week)
+    if (record['revision'] if record else 0) != state['revision'] or (
+            record and record['plan'] != state['saved_plan']):
+        _reset_external_draft(session_key)
+
+
 def _render_transfer(store, repository, week, failed_drafts):
     """Optional curriculum-only fallback. Uses the same draft storage as normal edits."""
     with st.expander('Import approved weekly questions', expanded=False):
@@ -562,12 +575,12 @@ def _render_transfer(store, repository, week, failed_drafts):
             for change in item['changes']:
                 st.caption(change + (' · replaces existing content' if change in item['conflicts'] else ''))
             if item['conflicts']:
-                with st.expander(f"Review Block {item['block']} replacements"):
-                    for detail in item['details']:
-                        if detail['label'] in item['conflicts']:
-                            st.write(detail['label'])
-                            st.write('Before', detail['before'])
-                            st.write('After', detail['after'])
+                st.caption(f"Review Block {item['block']} replacements")
+                for detail in item['details']:
+                    if detail['label'] in item['conflicts']:
+                        st.write(detail['label'])
+                        st.write('Before', detail['before'])
+                        st.write('After', detail['after'])
             for blocker in item['blockers']:
                 st.warning(blocker)
         conflicts = any(item['conflicts'] for item in preview['items'])
@@ -591,7 +604,7 @@ def _render_transfer(store, repository, week, failed_drafts):
 
 
 def render_weekly_planning(store):
-    if not teacher_can_present():
+    if not teacher_can_present() or not st.session_state.get('teacher_authed') or st.session_state.get('teacher_slide_only'):
         st.warning('Sign in as a teacher to plan assignments.')
         return
     st.markdown(PLANNER_CSS, unsafe_allow_html=True)
@@ -642,6 +655,11 @@ def render_weekly_planning(store):
         if st.button('Refresh saved draft', key='weekly_refresh_saved', disabled=session_key in failed_drafts):
             _reset_external_draft(session_key)
             st.rerun()
+        try:
+            if session_key not in failed_drafts:
+                _refresh_clean_draft(repository, session_key, class_id, week)
+        except Exception as exc:
+            st.warning('Could not check for externally saved drafts. ' + _message(exc))
         _render_transfer(store, repository, week, failed_drafts)
         try:
             if session_key not in st.session_state:
