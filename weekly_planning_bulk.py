@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from fact_engine import current_daily_date
 from weekly_planning import content, load_published_week, new_plan, validate_plan
+from weekly_planning_images import PENDING
 
 
 def copy_for_class(source: dict, target_baseline: dict) -> dict:
@@ -29,7 +30,8 @@ def _edited_payload(plan: dict) -> tuple:
     return (plan["grade"], plan["quiz_grade"],
             dumps(plan["standards"], sort_keys=True),
             dumps(plan["quiz_standards"], sort_keys=True),
-            dumps(plan["days"], sort_keys=True))
+            dumps(plan["days"], sort_keys=True),
+            dumps(plan.get(PENDING, {}), sort_keys=True))
 
 
 def _changed_days(plan: dict) -> list[int]:
@@ -55,6 +57,8 @@ def preview_targets(store, repository, source: dict, class_ids: list[str],
         # The source's in-session draft has already been saved by the sheet.
         revision = record["revision"] if record else 0
         blocks = []
+        if record and PENDING in record["plan"]:
+            blocks.append("Open this block and finish preparing its imported diagrams before publishing.")
         if class_id == source["class_id"] and source_revision is not None and (
             not record or record["revision"] != source_revision or
             _edited_payload(record["plan"]) != _edited_payload(validated)
