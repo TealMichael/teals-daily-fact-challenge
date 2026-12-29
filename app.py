@@ -3229,6 +3229,11 @@ def maybe_render_db_diagnostic(store: SupabaseFactStore | None) -> None:
         except Exception as exc:
             st.exception(exc)
 
+# Read-only release check: stop before database initialization or login restoration.
+if st.query_params.get("release") == "1":
+    st.caption(f"Teal's Daily Fact Challenge · v{APP_VERSION}")
+    st.stop()
+
 # An independent projector window gets only its signed class/date's published
 # slide, not a second authenticated teacher dashboard. A new Streamlit window
 # always has its own session, so teacher_authed cannot be reused there.
