@@ -139,5 +139,21 @@ class PostgresTests(unittest.TestCase):
         self.assertEqual(result["plan"]["days"][0]["questions"][0],old["plan"]["days"][0]["questions"][0])
         self.assertEqual(result["plan"]["days"][1:],old["plan"]["days"][1:])
 
+    def test_image_package_staging_and_guard(self):
+        from weekly_planning_image_bridge_tests import img_package
+        from weekly_planning_images import PENDING, pending_entries
+        from weekly_planning_bridge import verify_transfer
+        p=img_package()
+        rows,preview=self.preview(p)
+        statement=self.statements(p,rows,preview)[0]["sql"]
+        result=self.conn.execute(statement).fetchone()["saved_draft"]
+        self.assertIn(PENDING,result["plan"])
+        self.assertEqual(len(pending_entries(result["plan"])),1)
+        self.assertEqual(verify_transfer(preview,self.snapshot(p))[0]["pending_images"],1)
+        self.assertIsNone(self.conn.execute(statement).fetchone()["saved_draft"])
+        self.assertEqual(self.conn.execute("select count(*) as n from weekly_planning_drafts").fetchone()["n"],1)
+        for table in ["warmup_sets","weekly_quiz_sets","warmup_answers","weekly_quiz_answers"]:
+            self.assertEqual(self.conn.execute("select count(*) as n from "+table).fetchone()["n"],0)
+
 if __name__=="__main__":
     unittest.main(verbosity=2)
