@@ -25,7 +25,9 @@ from weekly_planning_editor import (PLANNER_CSS, render_question_card, mark_edit
                                     standard_picker_label, standard_skill_name,
                                     standard_matches_search, remember_recent_standards)
 from weekly_planning_bulk import preview_targets, publish_targets
-from weekly_planning_bridge import parse_package, store_snapshots, prepare_transfer, save_store
+from weekly_planning_bridge import (parse_package, store_snapshots, prepare_transfer, save_store,
+                                    materialize_images, retire_past_images)
+from weekly_planning_images import PENDING, pending_entries, verified_bytes
 
 
 def _message(exc):
@@ -101,6 +103,12 @@ def _flush_working_drafts(store, repository):
             continue
         state = st.session_state[key]
         if not isinstance(state, dict) or 'plan' not in state or 'saved_plan' not in state:
+            continue
+        if PENDING in state['plan']:
+            # Staged data is an already-saved draft. Never autosave over it or
+            # render editable controls until it resolves successfully.
+            if state['plan'] != state['saved_plan'] or state.get('save_error') or state.get('pending_images'):
+                failed.append(key)
             continue
         if _upload_pending_images(store, state) and not state.get('save_error'):
             _save_draft(repository, state)
@@ -566,20 +574,37 @@ def _render_transfer(store, repository, week, failed_drafts):
             if package['week_start'] != week.isoformat():
                 st.warning('Select the instructional week in your package first.')
                 return
-            preview = prepare_transfer(package, store_snapshots(store, repository, package))
+            snapshots = store_snapshots(store, repository, package)
+            preview = prepare_transfer(package, snapshots)
         except Exception as exc:
             st.error('Cannot preview transfer: ' + _message(exc))
             return
+        by_block = {row['block']: row for row in snapshots}
         for item in preview['items']:
             st.markdown(f"**Block {item['block']}** · {len(item['changes'])} change(s)")
             for change in item['changes']:
                 st.caption(change + (' · replaces existing content' if change in item['conflicts'] else ''))
+            for detail in item['details']:
+                question = detail['after']
+                if isinstance(question, dict):
+                    asset = item['plan'].get(PENDING, {}).get(question.get('image_path', ''))
+                    if asset:
+                        st.image(verified_bytes(asset), caption=detail['label'] + ' · ' + question['image_alt'], width=460)
             if item['conflicts']:
                 st.caption(f"Review Block {item['block']} replacements")
                 for detail in item['details']:
                     if detail['label'] in item['conflicts']:
                         st.write(detail['label'])
                         st.write('Before', detail['before'])
+                        before = detail['before']
+                        if isinstance(before, dict) and (before.get('image_path') or before.get('bank_image_path')):
+                            source = by_block[item['block']].get('record') or {}
+                            old_asset = source.get('plan', {}).get(PENDING, {}).get(before.get('image_path', ''))
+                            old_image = verified_bytes(old_asset) if old_asset else question_image_url(store, before)
+                            if old_image:
+                                st.image(old_image, caption=detail['label'] + ' · before', width=460)
+                            else:
+                                st.caption('Previous attachment is unavailable or expired; its saved reference is shown above.')
                         st.write('After', detail['after'])
             for blocker in item['blockers']:
                 st.warning(blocker)
@@ -601,6 +626,57 @@ def _render_transfer(store, repository, week, failed_drafts):
                 st.rerun()
             except Exception as exc:
                 st.error(_message(exc))
+
+
+def _prepare_imported_images(store, repository, state, session_key):
+    """Resolve a staged external draft before exposing editable/publish controls."""
+    if PENDING not in state["plan"]:
+        return True
+    prefix = session_key + "::import_images::"
+    if state["plan"] != state["saved_plan"] or state.get("save_error") or state.get("pending_images"):
+        st.error("Resolve existing unsaved work before preparing imported diagrams.")
+        return False
+    try:
+        entries = pending_entries(state["plan"])
+        if not entries:
+            raise ValueError("Invalid empty attachment manifest.")
+    except Exception as exc:
+        st.error("Cannot prepare imported diagrams: " + _message(exc))
+        return False
+    past = [e for e in entries if date.fromisoformat(state["plan"]["days"][e[0]]["date"]) < current_daily_date()]
+    st.caption(f"{len(entries)} imported diagram(s) are saved in this draft; preparing private image attachments.")
+    if past:
+        st.warning("Some unprocessed diagrams are for past dates. They cannot be uploaded. Retire those past attachments to continue; current and future questions are preserved.")
+        confirmed = st.checkbox("Retire only past unprocessed diagrams", key=prefix+"confirm_past")
+        if st.button("Retire past diagrams", disabled=not confirmed, key=prefix+"retire"):
+            try:
+                record = repository.load(state["plan"]["class_id"], date.fromisoformat(state["plan"]["week_start"]))
+                if not record or record["revision"] != state["revision"] or record["plan"] != state["saved_plan"]:
+                    raise ValueError("Saved draft changed. Refresh before retiring past diagrams.")
+                _accept_record(state, retire_past_images(repository, record))
+                state.pop("image_bridge_attempt_revision", None)
+                st.rerun()
+            except Exception as exc:
+                st.error(_message(exc))
+        return False
+    retry = st.button("Retry imported attachments", key=prefix+"retry") if state.get("image_bridge_error") else False
+    if state.get("image_bridge_attempt_revision") != state["revision"] or retry:
+        state["image_bridge_attempt_revision"] = state["revision"]
+        try:
+            record = repository.load(state["plan"]["class_id"], date.fromisoformat(state["plan"]["week_start"]))
+            if not record or record["revision"] != state["revision"] or record["plan"] != state["saved_plan"]:
+                raise ValueError("Saved draft changed. Refresh before preparing diagrams.")
+            _accept_record(state, materialize_images(store, repository, record))
+            state.pop("image_bridge_error", None)
+            state["notice"] = "Imported diagrams saved and verified. You can edit and review the week normally."
+            return True
+        except Exception as exc:
+            state["image_bridge_error"] = _message(exc)
+    st.error("Imported diagrams are not ready: " + state.get("image_bridge_error", "Refresh the saved draft."))
+    st.caption("The approved image data is still in the saved draft. Publishing is unavailable until the attachments are verified.")
+    for i, j, _, data in entries:
+        st.image(data, caption=f"{state['plan']['days'][i]['date']} · Q{j+1}", width=460)
+    return False
 
 
 def render_weekly_planning(store):
@@ -648,6 +724,8 @@ def render_weekly_planning(store):
         if report := st.session_state.pop('weekly_transfer_report', None):
             for item in report:
                 message = f"Block {item['block']}: {item['status']}"
+                if item.get("pending_images"):
+                    message += f" · {item['pending_images']} diagram(s) pending automatic preparation"
                 if item['status'] in ('saved', 'unchanged'):
                     st.success(message)
                 else:
@@ -673,6 +751,8 @@ def render_weekly_planning(store):
             st.error(_message(exc))
             return
         state = st.session_state[session_key]
+        if not _prepare_imported_images(store, repository, state, session_key):
+            return
         _exclude_past_days_from_publish(state)
         if 'recent_standard_codes' not in state:
             previous = st.session_state.get('weekly_planner_recent_by_class', {}).get(str(class_id), [])
