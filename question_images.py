@@ -87,6 +87,63 @@ def upload_question_image(store, uploaded_file, *, question_date: date, kind: st
     return storage_path
 
 
+def upload_verified_bridge_image(store, storage_path: str, data: bytes, *, question_date: date,
+                                 kind: str, slot: int) -> str:
+    """Reuse private storage and dated cleanup; never overwrite an object.
+
+    Register/verify expiration metadata BEFORE uploading, so an uncertain
+    upload or draft CAS cannot create an untracked object. Content-addressed
+    paths allow retries and concurrent identical attachments without duplicates.
+    """
+    from hashlib import sha256
+    from weekly_planning_images import image_path, verified_bytes
+    from base64 import b64encode
+
+    digest = sha256(data).hexdigest()
+    verified_bytes({"sha256": digest, "data_base64": b64encode(data).decode("ascii")})
+    if storage_path != image_path(question_date, kind, slot, digest):
+        raise ValueError("Attachment path does not match the verified bytes and destination.")
+    record = {"storage_path": storage_path, "question_date": question_date.isoformat(),
+              "expires_on": (question_date + timedelta(days=RETENTION_DAYS)).isoformat()}
+
+    def metadata():
+        response = (store.client.table("question_images")
+                    .select("storage_path,question_date,expires_on")
+                    .eq("storage_path", storage_path).limit(2).execute())
+        rows = getattr(response, "data", None)
+        if not isinstance(rows, list) or len(rows) > 1 or (rows and rows[0] != record):
+            raise ValueError("Existing attachment retention metadata does not match.")
+        return bool(rows)
+
+    if not metadata():
+        try:
+            store.client.table("question_images").insert(record).execute()
+        except Exception:
+            # A concurrent identical insert or a lost response can be safe,
+            # but only after reading back the exact expected metadata.
+            if not metadata():
+                raise ValueError("Image retention registration could not be confirmed.") from None
+        if not metadata():
+            raise ValueError("Image retention registration could not be confirmed.")
+
+    bucket = _bucket(store)
+    try:
+        bucket.upload(storage_path, data, file_options={"content-type": "image/webp", "upsert": "false"})
+    except Exception:
+        # Do not blindly retry or remove an object another draft might use.
+        # A duplicate or uncertain response is safe only if bytes match.
+        pass
+    try:
+        stored = bucket.download(storage_path)
+    except Exception:
+        raise ValueError("Image upload could not be verified. Retry from the saved draft.") from None
+    if stored != data or not metadata():
+        raise ValueError("Stored image or retention metadata does not match the approved attachment.")
+    if not signed_question_image_url(store, storage_path):
+        raise ValueError("The uploaded image cannot be displayed yet. Retry from the saved draft.")
+    return storage_path
+
+
 def signed_question_image_url(store, storage_path: str, *, expires_seconds: int = 3600) -> str:
     path = str(storage_path or "").strip()
     if not path:
