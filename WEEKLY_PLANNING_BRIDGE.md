@@ -1,4 +1,4 @@
-# Weekly Planning Bridge — schema 1
+# Weekly Planning Bridge — schemas 1 and 2
 
 This is a teacher-only, draft-only integration. It does not call the publication
 function, change grading, create classes, access rosters, or deploy anything.
@@ -42,7 +42,8 @@ Synthetic example (partial, not a real lesson):
 Questions use the existing app validators. Supported fields include accepted
 answers, choice options, labels, second answers, compare operands and order
 tiles. External image paths, arbitrary identity fields, student data and
-unknown fields are rejected. Use only curriculum content. Verify mathematical
+unknown fields are rejected. Schema 1 remains unchanged for text-only packages;
+schema 2 optionally includes approved diagram bytes (see below). Use only curriculum content. Verify mathematical
 answers independently before uploading: the app validator verifies answer
 format, not arbitrary mathematical correctness.
 
@@ -87,12 +88,88 @@ This direct path uses existing server functions, not an exposed endpoint.
 It can be used by a ChatGPT session with the connector and code execution
 available. Without those capabilities use the manual fallback.
 
+
+## Optional diagram attachments (schema 2)
+
+Use schema 2 **only after the matching app release is deployed and verified**.
+No new bucket, public endpoint, credentials, table, or column is needed.
+Schema 1 continues to work exactly as before. For each question with a diagram,
+include its complete native question fields and one additional field:
+
+```json
+"image": {
+  "data_base64": "<canonical base64 of the local PNG, JPEG, or WebP>",
+  "alt": "Describe the graph or diagram without marking the correct choice."
+}
+```
+
+Use local code to base64-encode the file; never paste encoded image bytes into
+chat, terminal output, GitHub or the teacher-visible report. No arbitrary URL,
+image path, bank image reference, or student content is accepted. Each source
+must be a single static PNG/JPEG/WebP, no greater than 384 KiB and 16 million
+pixels. The existing image normalizer produces WebP at up to 1800 pixels.
+A normalized image may be at most 128 KiB; the aggregate normalized image
+payload per package and per saved block/week may be at most 256 KiB. Schema 2
+JSON must be at most 600,000 bytes and the actual guarded SQL at most 1,800,000
+bytes. Never bypass the limits; simplify diagrams or split into explicitly
+approved targeted transfers, respecting existing pending-byte limits.
+
+The parser computes SHA-256 over the normalized bytes and derives an immutable
+date/kind/slot-specific storage path. The local preview stores exact approved
+bytes in the private draft's top-level `pending_question_images` manifest and
+shows their question references in before/after details. Inspect the actual
+normalized WebP bytes from the manifest before authorizing replacements
+(e.g. decode the preview's manifest data locally and render each image), and
+check every graph label, endpoint, arrow and correct answer. The digest covers
+the pending bytes and proposed native question content. Existing images are
+protected by the same explicit replacement rules; omitted slots and existing
+pending images on other slots remain unchanged. A text-only replacement of an
+image question is a conflicting replacement; do not remove its image without
+approval.
+
+The direct SQL workflow saves staged diagram bytes with the ordinary guarded
+draft save. It does NOT upload binary objects or publish. After the save,
+run the ordinary read-only snapshot, then
+`python weekly_planning_bridge.py verify preview.json --snapshot saved_snapshot.json`.
+Report the pending count separately from completed storage attachment. The
+verifier compares complete saved draft contents/revision (including exact
+staged bytes) and published snapshots. If the app already processed attachments,
+it recognizes the exact manifest-removal revision; this is not a direct Storage
+API download by ChatGPT. Never report staged bytes as fully uploaded.
+
+When the teacher next opens the affected block/week in the authenticated Weekly
+Planner, it automatically prepares the approved diagrams before showing editing
+or publication controls. It validates the saved manifest, classroom, date,
+published baseline, started-work lock booleans and draft revision. The existing
+private question-images bucket and question_images retention metadata are used
+via the Storage API. The upload is non-overwriting and each exact stored WebP,
+retention row and signed display URL is verified, then the staged bytes are
+removed using the existing revision-guarded draft save. Concurrent edits and
+ambiguous saves fail closed and require refresh; retry is explicit, uses the
+same immutable object, and cannot overwrite a different object. Failed uploads
+leave staged bytes intact, previewable, and cannot be published through the app.
+Normal editing, manual uploads, image removal, date-based copies and independent
+teacher publication then work as before. When separately saved on-level blocks
+both have pending images, open each affected block for its normal review before
+using the multi-block publication feature. A pending target cannot silently be
+overwritten by a shared publish. Past unprocessed attachments may be explicitly
+retired by the teacher; their question text/answers and published assignments
+are not changed. Unopened staged drafts retain bounded private bytes until
+review, replacement or explicit retirement; successfully processed objects
+retain the usual scheduled-date-plus-seven-day expiration.
+
+The existing publication RPC is deliberately unchanged: it operates on saved
+native assignment JSON. All supported app publication paths reject a pending
+manifest, and the bridge never calls that RPC. Never use schema 2 against a
+legacy app release or call publication directly via the connector.
+
 ## Manual fallback
 
 In the authenticated Plan page select the target instructional week.
 Open **Import approved weekly questions**, paste JSON or select a JSON file,
 review changes, explicitly authorize any listed replacements, then choose
-**Save to editable drafts**. The same validation and preview engine is used.
+**Save to editable drafts**. The same validation and preview engine is used, including diagram previews for
+schema 2. Images are automatically prepared when the selected block opens.
 The importer checks started work with a count-only HEAD request (no student records returned). The ordinary page continues to edit and publish independently. A refresh
 without unsaved work is available for externally saved drafts.
 
@@ -106,6 +183,8 @@ synthetic write to a real classroom or publication test against production.
 ### Offline security and reliability regressions
 
 - `python -B weekly_planning_bridge_tests.py` — package, approval, routing, native grading, CLI and concurrent edits.
+- `python -B weekly_planning_image_bridge_tests.py` — synthetic image validation, routing, approval, exact storage read-back, retention, failure/retry and concurrent edits.
+- `python -B weekly_planning_image_bridge_ui_tests.py` — real Streamlit AppTest of auto-processing, failure/retry and manual fallback, using an isolated synthetic Storage double.
 - `python -B weekly_planning_bridge_ui_tests.py` — real Streamlit AppTest with an isolated memory store and empty question-bank fixture; paste/file import, authentication, manual edits and stale-session protection.
 - `npm install --no-save --ignore-scripts @electric-sql/pglite@0.6.4` then
   `python -B weekly_planning_bridge_pg_tests.py` — real PostgreSQL WASM in memory,
