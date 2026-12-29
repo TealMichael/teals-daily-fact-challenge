@@ -8,6 +8,9 @@ from datetime import date, timedelta
 import hashlib
 import json
 from uuid import UUID
+from weekly_planning_images import (PENDING, MAX_IMAGE_PACKAGE_BYTES, MAX_SQL_BYTES, MAX_DRAFT_IMAGE_BYTES,
+                                    prepare_image, pending_entries, without_pending)
+from question_images import upload_verified_bridge_image
 
 from fact_engine import current_daily_date
 from indiana_math_standards import BY_CODE
@@ -44,12 +47,14 @@ def _reject_constant(_):
 def parse_package(raw):
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8")
-    if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_BYTES:
-        raise ValueError("Transfer must be a JSON text package of at most 128 KB.")
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_IMAGE_PACKAGE_BYTES:
+        raise ValueError("Transfer exceeds the maximum JSON package size.")
     p = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_constant)
     _keys(p, {"schema", "week_start", "track", "blocks", "updates"}, {"schema", "week_start", "track", "updates"})
-    if type(p["schema"]) is not int or p["schema"] != 1 or not isinstance(p["track"], str) or p["track"] not in TRACKS:
-        raise ValueError("Use transfer schema 1 and on-level or advanced track.")
+    if type(p["schema"]) is not int or p["schema"] not in (1, 2) or not isinstance(p["track"], str) or p["track"] not in TRACKS:
+        raise ValueError("Use transfer schema 1 or 2 and on-level or advanced track.")
+    if p["schema"] == 1 and len(raw.encode("utf-8")) > MAX_BYTES:
+        raise ValueError("Schema 1 transfer must be at most 128 KB.")
     week = date.fromisoformat(p["week_start"])
     if week.isoformat() != p["week_start"] or week.weekday() != 0:
         raise ValueError("Week start must be an ISO Monday.")
@@ -59,6 +64,7 @@ def parse_package(raw):
     if not isinstance(p["updates"], list) or not 1 <= len(p["updates"]) <= 5:
         raise ValueError("Specify one to five activity updates.")
     seen = set()
+    image_bytes = 0
     for u in p["updates"]:
         _keys(u, {"date", "questions", "enabled"}, {"date"})
         day = date.fromisoformat(u["date"])
@@ -73,10 +79,20 @@ def parse_package(raw):
             raise ValueError("Specify question slots or an explicit enabled setting.")
         if questions and u.get("enabled") is False:
             raise ValueError("Do not supply questions for a disabled day.")
+        assets = {}
         for slot, q in questions.items():
             if slot not in {str(n) for n in range(1, 6 if i == 4 else 3)}:
                 raise ValueError("Invalid question slot for this activity.")
-            _keys(q, QUESTION_FIELDS, {"prompt", "question_type", "correct_answer", "standard_code"})
+            _keys(q, QUESTION_FIELDS | ({"image"} if p["schema"] == 2 else set()),
+                  {"prompt", "question_type", "correct_answer", "standard_code"})
+            has_image = "image" in q
+            if has_image:
+                path, alt, asset = prepare_image(q.pop("image"), day, "quiz" if i == 4 else "igniter", int(slot))
+                assets[path] = asset
+                encoded = asset["data_base64"]
+                image_bytes += len(encoded) * 3 // 4 - encoded.count("=")
+                if image_bytes > MAX_DRAFT_IMAGE_BYTES:
+                    raise ValueError("Image package exceeds 256 KiB after normalization.")
             for k, value in q.items():
                 if k in LIST_FIELDS:
                     if not isinstance(value, list) or len(value) > 50 or any(not isinstance(x, str) or len(x) > 2000 for x in value):
@@ -89,8 +105,12 @@ def parse_package(raw):
             if code not in BY_CODE or (i == 4 and BY_CODE[code].grade not in {5, 6, 7}):
                 raise ValueError("Select a valid Indiana standard supported by this activity.")
             q["standard_description"] = BY_CODE[code].description
+            if has_image:
+                q.update(image_path=path, image_alt=alt)
             questions[slot] = normalize_question(q, "quiz" if i == 4 else "igniter", int(slot))
         u["questions"] = questions
+        if assets:
+            u[PENDING] = assets
     p["blocks"] = sorted(blocks)
     return p
 
@@ -173,6 +193,7 @@ def prepare_transfer(package, snapshots, *, today=None):
         plan = deepcopy(record["plan"]) if record else plan_from_snapshots(cid, week, published, prior, today=today)
         if plan["class_id"] != cid or plan["week_start"] != week.isoformat() or len(plan["days"]) != 5 or len(plan["baseline"]) != 5:
             raise ValueError("Saved plan identity or shape is invalid.")
+        pending_entries(plan)
         changes, conflicts, blockers, touched, details = [], [], [], [], []
         for u in package["updates"]:
             i = (date.fromisoformat(u["date"]) - week).days
@@ -185,6 +206,7 @@ def prepare_transfer(package, snapshots, *, today=None):
                 continue
             proposed = deepcopy(day)
             local_changes, local_conflicts, local_details = [], [], []
+            proposed_assets = deepcopy(plan.get(PENDING, {}))
             for slot, q in u["questions"].items():
                 j = int(slot) - 1
                 old = day["questions"][j]
@@ -197,6 +219,11 @@ def prepare_transfer(package, snapshots, *, today=None):
                        for key, value in old.items() if key != "slot"):
                     local_conflicts.append(label)
                 proposed["questions"][j] = deepcopy(q)
+                # A replacement affects only this explicitly targeted slot.
+                proposed_assets.pop(old.get("image_path", ""), None)
+                path = q.get("image_path", "")
+                if path in u.get(PENDING, {}):
+                    proposed_assets[path] = deepcopy(u[PENDING][path])
             if "enabled" in u and u["enabled"] != day.get("enabled", True):
                 label = f"{u['date']} enabled"
                 local_changes.append(label)
@@ -216,6 +243,10 @@ def prepare_transfer(package, snapshots, *, today=None):
                 local_conflicts.extend(x for x in local_changes if x not in local_conflicts)
             # Never enable a deliberately disabled day without an explicit setting.
             plan["days"][i] = proposed
+            if proposed_assets:
+                plan[PENDING] = proposed_assets
+            else:
+                plan.pop(PENDING, None)
             changes.extend(local_changes)
             details.extend(local_details)
             conflicts.extend(local_conflicts)
@@ -230,6 +261,7 @@ def prepare_transfer(package, snapshots, *, today=None):
                 codes = [q.get("standard_code") for q in proposed["questions"] if q.get("standard_code")]
                 if codes:
                     plan[grade_field] = BY_CODE[codes[0]].grade if codes[0] in BY_CODE and BY_CODE[codes[0]].grade in {5,6,7} else plan[grade_field]
+        pending_entries(plan)
         prepared.append({"block": s["block"], "class_id": cid, "revision": record["revision"] if record else 0,
                          "published": published, "plan": plan, "changes": changes,
                          "conflicts": conflicts, "blockers": blockers, "details": details, "touched": sorted(set(touched))})
@@ -258,7 +290,7 @@ def save_store(store, repository, package, preview, *, approval=None):
     for item in fresh["items"]:
         block = item["block"]
         if not item["changes"]:
-            results.append({"block": block, "status": "unchanged"})
+            results.append({"block": block, "status": "unchanged", **_pending_count(item["plan"])})
             continue
         # A different block can change after the first preflight (or after
         # another block saves). Recheck this block, then let the RPC enforce CAS.
@@ -275,18 +307,128 @@ def save_store(store, repository, package, preview, *, approval=None):
             record = repository.save(item["plan"], item["revision"])
             if record["plan"] != item["plan"] or record["revision"] != item["revision"] + 1:
                 raise ValueError("The saved record did not match the proposed draft.")
-            results.append({"block": block, "status": "saved", "revision": record["revision"]})
+            results.append({"block": block, "status": "saved", "revision": record["revision"], **_pending_count(record["plan"])})
         except Exception:
             # A timeout may have followed a committed save. Read back before retrying.
             try:
                 record = repository.load(item["class_id"], date.fromisoformat(fresh["week_start"]))
                 if record and record["plan"] == item["plan"] and record["revision"] == item["revision"] + 1:
-                    results.append({"block": block, "status": "saved", "revision": record["revision"]})
+                    results.append({"block": block, "status": "saved", "revision": record["revision"], **_pending_count(record["plan"])})
                     continue
             except Exception:
                 pass
             results.append({"block": block, "status": "unconfirmed — reload before retrying"})
     return results
+
+
+def _pending_count(plan):
+    count = len(plan.get(PENDING, {}))
+    return {"pending_images": count} if count else {}
+
+
+def verify_transfer(preview, snapshots):
+    """Compare replayed snapshots to the approved preview, including exact bytes.
+
+    A materialized plan is accepted only if the sole extra revision removed
+    the staged manifest; the teacher app performs the actual storage readback.
+    Never label a mismatching or missing record as saved.
+    """
+    if preview.get("digest") != _digest({k: v for k, v in preview.items() if k != "digest"}):
+        raise ValueError("Preview content changed.")
+    if sorted(s["block"] for s in snapshots) != preview["blocks"]:
+        raise ValueError("Verification snapshot must include exactly the target blocks.")
+    records = {s["block"]: s for s in snapshots}
+    results = []
+    for item in preview["items"]:
+        block, expected = item["block"], item["plan"]
+        row = records[block]
+        record = row["record"]
+        status = {"block": block, "status": "unconfirmed"}
+        if item["blockers"]:
+            status["status"] = "blocked"
+        elif row["class_id"] == item["class_id"] and row["published"] == item["published"]:
+            revision = item["revision"] + bool(item["changes"])
+            if record and record["revision"] == revision and record["plan"] == expected:
+                pending_entries(record["plan"])
+                status.update(status="saved" if item["changes"] else "unchanged",
+                              revision=revision, **_pending_count(expected))
+            elif not item["changes"] and not record and revision == 0:
+                status["status"] = "unchanged"
+            elif record and expected.get(PENDING) and record["revision"] == revision + 1:
+                clean = without_pending(expected, pending_entries(expected))
+                if record["plan"] == clean:
+                    status.update(status="saved" if item["changes"] else "unchanged",
+                                  revision=revision + 1, images_processed_by_app=True)
+        results.append(status)
+    return results
+
+
+def materialize_images(store, repository, record, *, today=None):
+    """Teacher-app only: resolve exact saved pending assets, never publish.
+
+    Storage objects are immutable/content-addressed, so a failed or concurrent
+    draft save can be retried without duplicating or deleting shared objects.
+    """
+    today = today or current_daily_date()
+    plan = record["plan"]
+    entries = pending_entries(plan)
+    if not entries:
+        return record
+    cid = plan["class_id"]
+    week = date.fromisoformat(plan["week_start"])
+
+    def check_current():
+        if repository.load(cid, week) != record:
+            raise ValueError("Saved draft changed. Refresh it before preparing attachments.")
+        classes = store.list_classes()
+        matches = [c for c in classes if str(c.class_id) == cid and c.class_name in ("Block 1", "Block 2", "Block 3")]
+        if len(matches) != 1 or sum(c.class_name == matches[0].class_name for c in classes) != 1:
+            raise ValueError("Cannot verify the attachment classroom.")
+        live = load_published_week(store, cid, week)
+        for i in {entry[0] for entry in entries}:
+            if date.fromisoformat(plan["days"][i]["date"]) < today:
+                raise ValueError("An unprocessed attachment is for a past date. Refresh or retire past attachments.")
+            if live[i] != plan["baseline"][i] or _assignment_locked(store, live[i], i):
+                raise ValueError("Published or started work changed. Attachments were not applied.")
+
+    check_current()
+    for i, j, path, data in entries:
+        day = date.fromisoformat(plan["days"][i]["date"])
+        upload_verified_bridge_image(store, path, data, question_date=day,
+                                     kind=plan["days"][i]["kind"], slot=j + 1)
+    check_current()
+    proposed = without_pending(plan, entries)
+    try:
+        saved = repository.save(proposed, record["revision"])
+    except Exception:
+        saved = repository.load(cid, week)
+    if not saved or saved["revision"] != record["revision"] + 1 or saved["plan"] != proposed:
+        raise ValueError("Attachment save could not be confirmed. Refresh the saved draft before retrying.")
+    return saved
+
+
+def retire_past_images(repository, record, *, today=None):
+    """Explicit teacher action; discard only pending bytes for past dates.
+
+    Keep past question text, answer, and path as historical draft content.
+    Never change a published assignment or current/future pending images.
+    """
+    today = today or current_daily_date()
+    plan = record["plan"]
+    entries = [e for e in pending_entries(plan)
+               if date.fromisoformat(plan["days"][e[0]]["date"]) < today]
+    if not entries:
+        return record
+    proposed = without_pending(plan, entries)
+    if repository.load(plan["class_id"], date.fromisoformat(plan["week_start"])) != record:
+        raise ValueError("Saved draft changed. Refresh before retiring past attachments.")
+    try:
+        saved = repository.save(proposed, record["revision"])
+    except Exception:
+        saved = repository.load(plan["class_id"], date.fromisoformat(plan["week_start"]))
+    if not saved or saved["revision"] != record["revision"] + 1 or saved["plan"] != proposed:
+        raise ValueError("Retirement could not be confirmed. Refresh the saved draft.")
+    return saved
 
 
 def _sql_text(value):
@@ -357,6 +499,8 @@ def save_sql(preview, approval=None, *, package, snapshots, today=None):
         sql = f"""select case when {predicate} then
             public.tdfc_save_week_plan({cid},{w},{int(item['revision'])},{_sql_json(item['plan'])})
             else null end as saved_draft;"""
+        if len(sql.encode("utf-8")) > MAX_SQL_BYTES:
+            raise ValueError("Guarded save exceeds the connector payload limit; use a smaller approved image package.")
         result.append({"block": block, "sql": sql})
     return result
 
@@ -365,14 +509,19 @@ if __name__ == "__main__":
     import argparse
     from pathlib import Path
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("snapshot", "preview", "save"))
+    parser.add_argument("action", choices=("snapshot", "preview", "save", "verify"))
     parser.add_argument("input", help="Local temporary JSON file; never commit actual classroom plans.")
     parser.add_argument("--snapshot")
     parser.add_argument("--package", help="Original approved package, required for save.")
     parser.add_argument("--approval")
     args = parser.parse_args()
     raw = Path(args.input).read_text(encoding="utf-8")
-    if args.action == "save":
+    if args.action == "verify":
+        if not args.snapshot:
+            parser.error("verify requires a fresh --snapshot")
+        print(json.dumps(verify_transfer(json.loads(raw, object_pairs_hook=_unique_pairs),
+                                         json.loads(Path(args.snapshot).read_text(), object_pairs_hook=_unique_pairs)), indent=2))
+    elif args.action == "save":
         if not args.package or not args.snapshot:
             parser.error("save requires --package and --snapshot")
         package = parse_package(Path(args.package).read_text(encoding="utf-8"))
