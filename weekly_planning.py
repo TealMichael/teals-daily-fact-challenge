@@ -18,6 +18,7 @@ from indiana_question_bank import editor_question, questions_for_standard
 from teacher_planning import monday_for
 from warmup import prepare_question
 from weekly_quiz import prepare_quiz_question
+from weekly_planning_images import PENDING
 
 
 def assignment_snapshot(record, kind: str):
@@ -165,6 +166,8 @@ def normalize_question(question: dict, kind: str, slot: int) -> dict:
 
 
 def validate_plan(plan: dict) -> dict:
+    if PENDING in plan:
+        raise ValueError("Finish preparing imported image attachments before publishing.")
     result = deepcopy(plan)
     start = date.fromisoformat(result["week_start"])
     if start.weekday() != 0 or len(result["days"]) != 5 or len(result["baseline"]) != 5:
